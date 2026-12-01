@@ -1,12 +1,15 @@
 """NaRA (Noise-aware Rank Adaptation) for MOSS-Image, ported from KohakuMossTrainer.
 
 h = W0 x + s B C(sigma) A x, with C(sigma) = I + c_scale F(e_sigma) produced by one
-shared hypernetwork. Runs as a bypass weight adapter: base weights (including
-quantized ones) are never modified, the sigma-dependent path is added in forward.
-LoHa / LoKr variants carry the core in their rank factors the same way the trainer
-does; DoRA normalizes after the live BA*C(sigma), per forward, in fp32.
+shared hypernetwork. Two routes: a bypass weight adapter (base weights, including
+quantized ones, are never modified, the sigma-dependent path is added in forward)
+and a weight-patch adapter that folds the same arithmetic into the weight so a
+quantized base keeps its fused kernel. LoHa / LoKr variants carry the core in
+their rank factors the same way the trainer does; DoRA normalizes after the live
+BA*C(sigma), per forward, in fp32.
 """
 
+import itertools
 import json
 import logging
 import os
@@ -792,3 +795,253 @@ class NaraAdapter(WeightAdapterBase):
             wp = weight if off is None else weight.narrow(*off)
             wp += function((strength * diff).type(wp.dtype))
         return weight
+
+
+# ---------------------------------------------------------------------------
+# Weight-patch route.
+#
+# The bypass route replaces module.forward and sets comfy_force_forward, and
+# `comfy.ops.linear_input_act` reads that flag first: the ffn_down then skips the
+# quantized fused kernel (where situ is folded into the activation quantization)
+# and runs the eager epilogue instead, which keeps ~4 activation-sized temporaries
+# alive. On an int8_convrot base with a 5 GB model that alone can exhaust an 8 GB
+# card. ComfyUI re-runs a weight patch on every cast (LowVramPatch ->
+# lora.calculate_weight), so a sigma-dependent weight can stay live without
+# touching the forward path: the layer keeps its fused kernel and only the dense
+# weight patch is materialised, once per layer per forward.
+#
+# comfy rebuilds adapters as `type(v)(loaded_keys, weights)` whenever it pins a
+# module (lora.prefetch_prepared_value), sometimes with `copy=False` into a buffer
+# whose contents are not written yet: nothing may be read out of `weights` in the
+# constructor. The shared state therefore rides on a per-adapter subclass, which
+# `type(v)` preserves, instead of on a tensor or a registry.
+# ---------------------------------------------------------------------------
+
+_SPEC_IDS = itertools.count(1)
+_warned_export_sigma = False
+
+
+class _WeightSpec:
+    """Per-adapter state shared by every rebuilt instance: the hypernetwork, the
+    part layout (offsets, alphas, tensor names) and the DoRA axis."""
+
+    __slots__ = ("hyper", "variant", "export_sigma", "layout", "rank", "wd_on_out")
+
+    def __init__(self, hyper, variant, export_sigma, layout, rank, wd_on_out):
+        self.hyper = hyper
+        self.variant = variant
+        self.export_sigma = float(export_sigma)
+        self.layout = layout
+        self.rank = rank
+        self.wd_on_out = wd_on_out
+
+
+def _merged_norm(weight, axis, upc=None, down=None, dw=None, chunk=1024):
+    """`||W + dW||` per output row (axis=1) or per input column (axis=0), fp32.
+
+    `dW` is either a materialised dense delta (`dw`) or the factorized
+    `upc @ down`; the factorized form keeps the dense delta out of memory, which
+    is the point of this route. Everything is accumulated chunk-wise in fp32, so
+    the peak is one chunk of the weight, not a whole fp32 copy."""
+    eps = torch.finfo(torch.float32).eps
+    if dw is not None:
+        dw = dw.float()
+        if axis == 1:
+            sq = torch.empty(weight.shape[0], dtype=torch.float32, device=weight.device)
+            for c in range(0, weight.shape[0], chunk):
+                wp = weight[c:c + chunk].float() + dw[c:c + chunk]
+                sq[c:c + chunk] = (wp * wp).sum(1)
+        else:
+            sq = torch.empty(weight.shape[1], dtype=torch.float32, device=weight.device)
+            for c in range(0, weight.shape[1], chunk):
+                wp = weight[:, c:c + chunk].float() + dw[:, c:c + chunk]
+                sq[c:c + chunk] = (wp * wp).sum(0)
+        return sq.clamp_min(0).sqrt() + eps
+
+    upc = upc.float()
+    down32 = down.float()
+    if axis == 1:
+        out_f = weight.shape[0]
+        sq = torch.empty(out_f, dtype=torch.float32, device=weight.device)
+        cross = torch.empty_like(sq)
+        for c in range(0, out_f, chunk):
+            wp = weight[c:c + chunk].float()
+            sq[c:c + chunk] = (wp * wp).sum(1)
+            # <W, upc @ down> per row, without materialising the dense delta
+            cross[c:c + chunk] = ((wp @ down32.T) * upc[c:c + chunk]).sum(1)
+        delta2 = ((upc @ (down32 @ down32.T)) * upc).sum(1)
+    else:
+        in_f = weight.shape[1]
+        sq = torch.empty(in_f, dtype=torch.float32, device=weight.device)
+        cross = torch.empty_like(sq)
+        for c in range(0, in_f, chunk):
+            wp = weight[:, c:c + chunk].float()
+            sq[c:c + chunk] = (wp * wp).sum(0)
+            # <W, upc @ down> per column: sum_k down[k, i] * (W^T upc)[i, k]
+            cross[c:c + chunk] = ((wp.T @ upc) * down32[:, c:c + chunk].T).sum(1)
+        delta2 = (((upc.T @ upc) @ down32) * down32).sum(0)
+    return (sq + 2.0 * cross + delta2).clamp_min(0).sqrt() + eps
+
+
+class NaraWeightAdapter(WeightAdapterBase):
+    """NaRA as a ComfyUI weight patch (lora / loha / lokr, with or without DoRA).
+
+    The bypass hook's epilogue, moved into the weight:
+
+        output axis:  W' = W + m ((r - 1) W + r dW)
+        input axis:   W' = (1 - m) W + m (W + dW) diag(c)
+
+    with r / c = mag / ||W + dW|| read from `W + dW` at the live sigma and dW the
+    raw delta (`up @ C(sigma)^T @ down`, scale folded in, no strength). The bias
+    is untouched, as in `NaraAdapter._dora_out` / `_dora_in`. SORA is not handled
+    here: those tensors condition the layer output, not the weight, so a file that
+    carries them keeps the bypass route (see `carries_sora`).
+
+    `strength` arrives from `add_patches`; `strength_model` is always 1.0.
+    """
+
+    name = "nara"
+    _spec = None
+
+    def __init__(self, loaded_keys, weights):
+        spec = type(self)._spec
+        if spec is None:
+            raise RuntimeError("moss-nara: build the weight adapter with from_parts()")
+        self.loaded_keys = loaded_keys
+        self.weights = weights
+        self.hyper = spec.hyper
+        self.variant = spec.variant
+        self.export_sigma = spec.export_sigma
+        self.rank = spec.rank
+        self.wd_on_out = spec.wd_on_out
+        self.parts = []
+        i = 0
+        for offset, alpha, names, has_dora in spec.layout:
+            idx = {name: i + j for j, name in enumerate(names)}
+            i += len(names)
+            dora_idx = None
+            if has_dora:
+                dora_idx = i
+                i += 1
+            self.parts.append((offset, alpha, idx, dora_idx))
+        self.has_dora = any(dora_idx is not None for _, _, _, dora_idx in self.parts)
+        self._eye_cache = None
+
+    @classmethod
+    def from_parts(cls, loaded_keys, parts, hyper, variant, export_sigma=0.5):
+        layout, tensors = [], []
+        for offset, alpha, ts, ds, _sora in parts:
+            names = tuple(ts)
+            layout.append((offset, alpha, names, ds is not None))
+            tensors.extend(ts[name] for name in names)
+            if ds is not None:
+                tensors.append(ds)
+        wd_on_out = True
+        first_dora = next((ds for _, _, _, ds, _ in parts if ds is not None), None)
+        if first_dora is not None:
+            out_features = NaraAdapter._out_features(parts[0])
+            in_features = NaraAdapter._in_features(parts[0])
+            if first_dora.shape[0] == out_features:
+                wd_on_out = True
+            elif first_dora.numel() == in_features:
+                wd_on_out = False
+            else:
+                raise ValueError(
+                    f"dora_scale shape {tuple(first_dora.shape)} matches neither axis "
+                    f"({out_features}, {in_features})"
+                )
+        rank = rank_of(variant, parts[0][2])
+        spec = _WeightSpec(hyper, variant, export_sigma, layout, rank, wd_on_out)
+        # comfy rebuilds adapters with `type(v)(loaded_keys, weights)`: the subclass
+        # carries the spec so the constructor never has to read `weights`.
+        cls_ = type(f"NaraWeightAdapter{next(_SPEC_IDS)}", (cls,), {"_spec": spec})
+        return cls_(loaded_keys, tuple(tensors))
+
+    def _tensors(self, idx):
+        return {name: self.weights[i] for name, i in idx.items()}
+
+    def _scale(self, alpha, ts):
+        return 1.0 if alpha is None else alpha / rank_of(self.variant, ts)
+
+    def _core_at(self, sigma, device):
+        """C(sigma) in fp32 on `device`; the identity when the file has no
+        hypernetwork. SORA files keep the bypass route, but the layout may still
+        carry no core."""
+        if self.hyper is None:
+            cache = self._eye_cache
+            if cache is None or cache[0] != (self.rank, device):
+                cache = ((self.rank, device), torch.eye(self.rank, dtype=torch.float32, device=device))
+                self._eye_cache = cache
+            return cache[1]
+        if next(self.hyper.parameters()).device != device:
+            self.hyper.to(device)
+        return _core(self.hyper, sigma)
+
+    def calculate_weight(self, weight, key, strength, strength_model, offset, function,
+                         intermediate_dtype=torch.float32, original_weight=None):
+        m = float(strength)
+        if m == 0.0:
+            return weight
+        sigma = _sigma
+        if sigma is None:
+            sigma = self.export_sigma
+            _warn_export_sigma(sigma)
+        core = self._core_at(sigma, weight.device)
+        if self.variant == "lora":
+            self._patch_lora(weight, m, core)
+        else:
+            self._patch_dense(weight, m, core)
+        return weight
+
+    def _patch_lora(self, weight, m, core):
+        dt = weight.dtype
+        core_t = core.to(dt)
+        for offset, alpha, idx, dora_idx in self.parts:
+            ts = self._tensors(idx)
+            scale = self._scale(alpha, ts)
+            up = ts["lora_up.weight"].to(dt)
+            down = ts["lora_down.weight"].to(dt)
+            upc = (up @ core_t.T) * scale
+            ws = weight if offset is None else weight.narrow(*offset)
+            if dora_idx is None:
+                ws.addmm_(upc, down, beta=1.0, alpha=m)
+                continue
+            mag = self.weights[dora_idx].to(device=ws.device, dtype=torch.float32).reshape(-1)
+            if self.wd_on_out:
+                r = mag / _merged_norm(ws, 1, upc=upc, down=down)
+                ws.mul_((1.0 + m * (r - 1.0)).to(dt).unsqueeze(1))
+                ws.addmm_(upc * (m * r).to(dt).unsqueeze(1), down, beta=1.0)
+            else:
+                c = mag / _merged_norm(ws, 0, upc=upc, down=down)
+                ws.mul_(((1.0 - m) + m * c).to(dt).unsqueeze(0))
+                ws.addmm_(upc, down * (m * c).to(dt).unsqueeze(0), beta=1.0)
+
+    def _patch_dense(self, weight, m, core):
+        dt = weight.dtype
+        for offset, alpha, idx, dora_idx in self.parts:
+            ts = self._tensors(idx)
+            scale = self._scale(alpha, ts)
+            dw = part_delta(self.variant, {k: v.to(dt) for k, v in ts.items()}, core.to(dt), scale, dt)
+            ws = weight if offset is None else weight.narrow(*offset)
+            if dora_idx is None:
+                ws.add_(dw, alpha=m)
+                continue
+            mag = self.weights[dora_idx].to(device=ws.device, dtype=torch.float32).reshape(-1)
+            if self.wd_on_out:
+                r = mag / _merged_norm(ws, 1, dw=dw)
+                ws.mul_((1.0 + m * (r - 1.0)).to(dt).unsqueeze(1))
+                ws.add_(dw.mul_((m * r).to(dt).unsqueeze(1)))
+            else:
+                c = mag / _merged_norm(ws, 0, dw=dw)
+                ws.mul_(((1.0 - m) + m * c).to(dt).unsqueeze(0))
+                ws.add_(dw.mul_((m * c).to(dt).unsqueeze(0)))
+
+
+def _warn_export_sigma(sigma):
+    global _warned_export_sigma
+    if not _warned_export_sigma:
+        _warned_export_sigma = True
+        logging.warning(
+            "[moss-nara] sampled without the NaRA KSampler: the weight patch uses "
+            "export_sigma=%.3f for every step", sigma,
+        )

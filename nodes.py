@@ -18,6 +18,7 @@ from comfy.weight_adapter.bypass import BypassInjectionManager
 
 from .nara import (
     NaraAdapter,
+    NaraWeightAdapter,
     bake_tensors,
     carries_sora,
     group_nara_layers,
@@ -35,6 +36,7 @@ from .nara import (
 
 INJECTION_PREFIX = "moss_nara_"
 MODEL_OPTION_FUSED = "moss_nara_fused"
+MODEL_OPTION_MODE = "moss_nara_mode"
 
 
 class NaraInjection:
@@ -94,26 +96,13 @@ def _map_nara_layers(model, layers):
     return map_nara_layers(key_map, layers)
 
 
-def _load_nara(model, tensors, meta, strength_model):
-    hyper_tensors, rest = split_hyper(tensors)
-    # A file with SORA but no nara_hyper.* is a plain adapter plus Pre-Diag / Post-Ortho
-    # (the trainer's NARA=False run). Those read the base output and the rank factors,
-    # not C(sigma), so it still needs this dynamic path: ComfyUI's native patches have no
-    # slot for sora_diag / sora_C and would drop them with a warning per layer.
-    hyper = hyper_from(hyper_tensors, meta) if hyper_tensors else None
-    layers = group_nara_layers(rest)
-    groups, loaded_keys, variant = _map_nara_layers(model, layers)
-    if not groups:
-        raise ValueError("no NaRA layer matched this model")
-    has_dora = any(
-        ds is not None for parts in groups.values() for _, _, _, ds, _ in parts
-    )
+def _load_nara(model, hyper, groups, loaded_keys, variant, meta, strength_model):
     sora_conds = sum(1 for parts in groups.values() for *_, s in parts if s)
     logging.info(
         "[moss-nara] loaded %s-%s%s%s (%d weights, dynamic core)",
         "NaRA" if hyper is not None else "SORA",
         variant,
-        "+DoRA" if has_dora else "",
+        "+DoRA" if _has_dora(groups) else "",
         "+SORA" if sora_conds else "",
         len(groups),
     )
@@ -128,6 +117,53 @@ def _load_nara(model, tensors, meta, strength_model):
     inner = manager.create_injections(model.model)[0]
     m = model.clone()
     m.set_injections(f"{INJECTION_PREFIX}{uuid.uuid4().hex[:8]}", [NaraInjection(inner, adapters, hyper)])
+    return m
+
+
+def _has_dora(groups):
+    return any(ds is not None for parts in groups.values() for _, _, _, ds, _ in parts)
+
+
+def _quantized_base(model, groups):
+    """The adapter's target layers hold quantized weights (int8 / fp8 / nvfp4...).
+
+    `quant_format` is set on the MixedPrecisionOp from the checkpoint's comfy_quant
+    key at load time, so it is known before the weights are faulted in."""
+    for weight_key in groups:
+        try:
+            module = model.model.get_submodule(weight_key[: -len(".weight")])
+        except (AttributeError, KeyError):
+            continue
+        if getattr(module, "quant_format", None) is not None:
+            return True
+        if isinstance(getattr(module, "weight", None), comfy.ops.QuantizedTensor):
+            return True
+    return False
+
+
+def _load_nara_patch(model, hyper, groups, loaded_keys, variant, meta, strength_model):
+    """Weight-patch route: no forward hook, so `comfy_force_forward` stays off and a
+    quantized base keeps the fused kernel in `linear_input_act`."""
+    patches = {}
+    for weight_key, parts in groups.items():
+        parts.sort(key=lambda p: p[0][1] if p[0] is not None else 0)
+        patches[weight_key] = NaraWeightAdapter.from_parts(
+            loaded_keys, parts, hyper, variant, _export_sigma(meta)
+        )
+    logging.info(
+        "[moss-nara] loaded %s-%s%s (%d weights, weight patch)",
+        "NaRA" if hyper is not None else "SORA",
+        variant,
+        "+DoRA" if _has_dora(groups) else "",
+        len(groups),
+    )
+    m = model.clone()
+    m.add_patches(patches, strength_model, 1.0)
+    m.model_options[MODEL_OPTION_MODE] = "patch"
+    if hyper is not None:
+        # Move once here, not on the first forward: a module move inside the
+        # model's malloc graph would count as a graph break.
+        hyper.to(comfy.model_management.get_torch_device())
     return m
 
 
@@ -150,30 +186,59 @@ class MossNaraLoader(io.ComfyNode):
             node_id="MossNara_Loader",
             display_name="Adapter Loader (MOSS-Image, NaRA auto)",
             category="moss_nara",
-            description="Load a MOSS-Image adapter, detecting its type automatically: NaRA (lora/loha/lokr, with or without DoRA) runs as a dynamic bypass adapter — sample with the NaRA KSampler Advanced; plain lora/loha/lokr (with or without DoRA) loads through ComfyUI's native patches and works with any sampler.",
+            description="Load a MOSS-Image adapter, detecting its type automatically: NaRA (lora/loha/lokr, with or without DoRA) runs as a dynamic bypass adapter — sample with the NaRA KSampler; plain lora/loha/lokr (with or without DoRA) loads through ComfyUI's native patches and works with any sampler. mode=auto folds a NaRA adapter into the weight when the base is quantized (int8/fp8), which keeps the quantized fused kernel; bypass keeps the forward hook.",
             inputs=[
                 io.Model.Input("model"),
                 io.Combo.Input("lora_name", options=folder_paths.get_filename_list("loras")),
                 io.Float.Input("strength_model", default=1.0, min=-10.0, max=10.0, step=0.01),
+                io.Combo.Input("mode", options=["auto", "patch", "bypass"], default="auto"),
             ],
             outputs=[io.Model.Output()],
         )
 
     @classmethod
-    def execute(cls, model, lora_name, strength_model) -> io.NodeOutput:
+    def execute(cls, model, lora_name, strength_model, mode="auto") -> io.NodeOutput:
         if strength_model == 0.0:
             return io.NodeOutput(model)
         _check_moss(model)
         path = folder_paths.get_full_path_or_raise("loras", lora_name)
         tensors, meta = read_adapter(path)
         tensors, meta = normalize_ema(tensors, meta, path)
-        hyper_tensors, _ = split_hyper(tensors)
-        if hyper_tensors or carries_sora(tensors):
-            return io.NodeOutput(_load_nara(model, tensors, meta, strength_model))
-        return io.NodeOutput(_load_static(model, tensors, strength_model))
+        hyper_tensors, rest = split_hyper(tensors)
+        if not (hyper_tensors or carries_sora(tensors)):
+            return io.NodeOutput(_load_static(model, tensors, strength_model))
+        # A file with SORA but no nara_hyper.* is a plain adapter plus Pre-Diag /
+        # Post-Ortho (the trainer's NARA=False run). Those read the base output and
+        # the rank factors, not C(sigma), so it still needs a dynamic path:
+        # ComfyUI's native patches have no slot for sora_diag / sora_C and would
+        # drop them with a warning per layer.
+        hyper = hyper_from(hyper_tensors, meta) if hyper_tensors else None
+        layers = group_nara_layers(rest)
+        groups, loaded_keys, variant = _map_nara_layers(model, layers)
+        if not groups:
+            raise ValueError("no NaRA layer matched this model")
+        has_sora = any(s is not None for parts in groups.values() for *_, s in parts)
+        if mode == "bypass" or (has_sora and mode != "patch"):
+            return io.NodeOutput(
+                _load_nara(model, hyper, groups, loaded_keys, variant, meta, strength_model)
+            )
+        if has_sora:
+            raise ValueError(
+                f"{lora_name}: SORA tensors condition the layer output, the weight "
+                "patch route cannot express them; use mode=bypass"
+            )
+        if mode == "patch" or _quantized_base(model, groups):
+            return io.NodeOutput(
+                _load_nara_patch(model, hyper, groups, loaded_keys, variant, meta, strength_model)
+            )
+        return io.NodeOutput(
+            _load_nara(model, hyper, groups, loaded_keys, variant, meta, strength_model)
+        )
 
 
 def _has_nara(model):
+    if model.model_options.get(MODEL_OPTION_MODE) == "patch":
+        return True
     return any(k.startswith(INJECTION_PREFIX) for k in model.injections)
 
 
@@ -207,10 +272,13 @@ class MossNaraFastMode(io.ComfyNode):
         m = model.clone()
         m.model_options[MODEL_OPTION_FUSED] = fused
         if fused:
-            logging.info(
-                "[moss-nara] fast mode: fused epilogue enabled (%d adapters upstream)",
-                sum(len(injection.adapters) for injection in _nara_injections(model)),
-            )
+            if model.model_options.get(MODEL_OPTION_MODE) == "patch":
+                logging.info("[moss-nara] fast mode: not used by the weight patch route")
+            else:
+                logging.info(
+                    "[moss-nara] fast mode: fused epilogue enabled (%d adapters upstream)",
+                    sum(len(injection.adapters) for injection in _nara_injections(model)),
+                )
         return io.NodeOutput(m)
 
 
