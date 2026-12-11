@@ -71,6 +71,7 @@ def main(path: str) -> int:
         fails.append("no nara_hyper tensors (the loader would refuse the file)")
 
     variants, with_sora, without_sora = set(), 0, 0
+    rank_by_stem = {}
     for stem, parts in layers.items():
         sora, factors = mod.split_sora(parts)
         if sora:
@@ -78,12 +79,18 @@ def main(path: str) -> int:
         else:
             without_sora += 1
         if not set(factors) & set(mod.SORA_NAMES):
-            variants.add(mod.variant_of(factors))
+            variant = mod.variant_of(factors)
+            variants.add(variant)
+            rank_by_stem[stem] = mod.rank_of(variant, factors)
         else:
             fails.append(f"{stem}: SORA keys leaked into the factor set")
 
     print(f"  variants {sorted(variants)}")
     print(f"  layers with SORA {with_sora}, without {without_sora}")
+    if rank_by_stem:
+        ranks = sorted(set(rank_by_stem.values()))
+        top = ranks[-1]
+        print(f"  layer ranks {ranks} (largest {top})")
 
     # the hypernetwork rebuilds from the recorded config and moves with sigma (a
     # trained run has pushed C off the identity it starts at)
@@ -96,6 +103,22 @@ def main(path: str) -> int:
           f"max|C-I| by sigma {[f'{d:.4f}' for d in devs]}")
     if not any(d > 0 for d in devs):
         fails.append("the hypernetwork still emits the identity everywhere")
+    if rank_by_stem and hyper.dim != max(rank_by_stem.values()):
+        fails.append(
+            f"hyper dim {hyper.dim} != largest layer rank {max(rank_by_stem.values())}"
+        )
+
+    # mixed ranks: the fixed-sigma bake reads each layer's leading block
+    core = cores[1]
+    for stem, r in list(rank_by_stem.items())[:8]:
+        sora, factors = mod.split_sora(layers[stem])
+        if mod.variant_of(factors) != "lora":
+            continue
+        baked = mod.bake_tensors("lora", factors, core)["lora_up.weight"]
+        want = factors["lora_up.weight"].float() @ core[:r, :r].T
+        err = (baked - want).abs().max().item()
+        if err > 1e-6:
+            fails.append(f"{stem}: bake leading-block mismatch {err:.2e}")
 
     # one real layer: the conditioning through the plugin's class
     stem, parts = next(iter(layers.items()))

@@ -93,6 +93,10 @@ def hyper_from(tensors, meta):
     if spec:
         fields = json.loads(spec)
         dim, kwargs = int(fields["dim"]), fields.get("algo_kwargs", {})
+        ranks = fields.get("ranks") or {}
+        if ranks:
+            # FLowRA sizes the hyper by the largest rank, not the nominal DIM
+            dim = max(int(r) for r in ranks.values())
     elif "ss_network_args" in meta:
         dim = int(meta["ss_network_dim"])
         kwargs = json.loads(meta["ss_network_args"])
@@ -178,7 +182,10 @@ def rank_of(variant, parts):
 
 
 def part_delta(variant, parts, core, scale, dtype):
-    """One layer's dense dW at the given core, in `dtype` (fp32 for the DoRA norm)."""
+    """One layer's dense dW at the given core, in `dtype` (fp32 for the DoRA norm).
+    The core is the shared [D, D] matrix; a part of rank r reads its leading block."""
+    r = rank_of(variant, parts)
+    core = core[:r, :r]
     if variant == "lora":
         up = parts["lora_up.weight"].to(dtype)
         down = parts["lora_down.weight"].to(dtype)
@@ -315,6 +322,8 @@ class SoraConditioning:
 def bake_tensors(variant, parts, core):
     """The fixed-sigma plain-adapter tensors: the core folded into the up factors
     (the trainer's comfy export rule), alpha and dora_scale carried over."""
+    r = rank_of(variant, parts)
+    core = core[:r, :r]
     out = {k: v for k, v in parts.items() if k in COMMON_NAMES}
     if variant == "lora":
         out["lora_up.weight"] = parts["lora_up.weight"].float() @ core.T
@@ -422,7 +431,9 @@ class NaraAdapter(WeightAdapterBase):
                 self._lora.append(
                     (offset, self._scale(alpha, self._tensors(idx)), idx["lora_up.weight"], idx["lora_down.weight"])
                 )
-            self.rank = self.weights[self._lora[0][3]].shape[0]
+            # FLowRA gives fused slices their own ranks: the shared core is the largest,
+            # every slice reads its leading block.
+            self.rank = max(self.weights[down_idx].shape[0] for _, _, _, down_idx in self._lora)
         self._conds = [c for c in self.sora if c.any]
         self._need_base = any(c.pre for c in self._conds)
         # Fused epilogue: accumulate the up projection into the layer output instead
@@ -460,7 +471,8 @@ class NaraAdapter(WeightAdapterBase):
         return 1.0 if alpha is None else alpha / rank_of(self.variant, ts)
 
     def _core_at(self, rank, device=None):
-        """The current C(sigma) for this adapter: I(rank) when it has no hypernetwork,
+        """The current C(sigma) full [D, D] (each slice reads its leading r x r block)
+        or the identity at the adapter's largest rank when it has no hypernetwork,
         which is exactly what a file without `nara_hyper.*` means (no noise axis).
         The identity is cached per (rank, device); a hypernetwork's core comes from
         its own parameters, already on the compute device."""
@@ -490,7 +502,8 @@ class NaraAdapter(WeightAdapterBase):
             down = down.to(x.dtype)
         hidden = F.linear(x, down)
         if self.hyper is not None:
-            hidden = hidden @ self._core_typed(core, x.dtype, x.device)
+            r = down.shape[0]
+            hidden = hidden @ self._core_typed(core, x.dtype, x.device)[:r, :r]
         return hidden
 
     def _delta(self, x, ts, core, scale):
@@ -501,7 +514,8 @@ class NaraAdapter(WeightAdapterBase):
             hidden = F.linear(x, down)
             # no hypernetwork means the core is the exact identity: skip the matmul
             if self.hyper is not None:
-                hidden = hidden @ core.to(device=x.device, dtype=x.dtype)
+                r = down.shape[0]
+                hidden = hidden @ core.to(device=x.device, dtype=x.dtype)[:r, :r]
             return F.linear(hidden, up) * scale
         core_x = core.to(device=x.device, dtype=x.dtype)
         dw = part_delta(self.variant, ts, core_x, scale, x.dtype)
@@ -626,27 +640,28 @@ class NaraAdapter(WeightAdapterBase):
 
     def _statics(self, module, device):
         """The frozen base terms of the Gram expansion, fp32, grouped by slice shape
-        so a step batches them: per group (W down^T, up, down down^T, ||W||^2, mag)
-        on the output axis or (W^T up, down, up^T up, ||W||^2, mag) on the input
-        axis, plus each part's span in the group-flattened ratio vector. One dequant
-        at first use serves every step; rebuilt if the device moves."""
+        so a step batches them: per group (W down^T, scale-folded up, down down^T,
+        ||W||^2, mag) on the output axis or (W^T up, down, up^T up, ||W||^2, mag) on
+        the input axis, plus each part's span in the group-flattened ratio vector.
+        The FLowRA per-module alpha lives in the folded scale, so ||W + dW(sigma)||
+        matches the delta the epilogue applies. One dequant at first use serves every
+        step; rebuilt if the device moves."""
         cache = self._norm_cache
         if cache is not None and cache[0] == device:
             return cache[1], cache[2]
         w, bias, stream = comfy.ops.cast_bias_weight(module, dtype=torch.float32, device=device, offloadable=True)
         try:
             groups = {}
-            for pi, (offset, _, idx, dora_idx) in enumerate(self.parts):
+            for pi, (offset, alpha, idx, dora_idx) in enumerate(self.parts):
                 ts = self._tensors(idx)
                 wp = w if offset is None else w.narrow(0, offset[1], offset[2])
                 mag = self.weights[dora_idx].to(device=device, dtype=torch.float32).reshape(-1)
+                up = ts["lora_up.weight"].to(device=device, dtype=torch.float32)
+                up = up * self._scale(alpha, ts)
+                down = ts["lora_down.weight"].to(device=device, dtype=torch.float32)
                 if self.wd_on_out:
-                    up = ts["lora_up.weight"].to(device=device, dtype=torch.float32)
-                    down = ts["lora_down.weight"].to(device=device, dtype=torch.float32)
                     entry = (wp @ down.T, up, down @ down.T, (wp * wp).sum(dim=1), mag)
                 else:
-                    up = ts["lora_up.weight"].to(device=device, dtype=torch.float32)
-                    down = ts["lora_down.weight"].to(device=device, dtype=torch.float32)
                     entry = (wp.T @ up, down, up.T @ up, (wp * wp).sum(dim=0), mag)
                 groups.setdefault(entry[0].shape, []).append((pi, entry))
         finally:
@@ -673,14 +688,17 @@ class NaraAdapter(WeightAdapterBase):
         groups, spans = self._statics(module, device)
         flat = []
         for a, b, g, base2, mag in groups:
+            # a shape group shares one rank; FLowRA layers read their leading blocks
+            r = g.shape[-1]
+            cg = core[:r, :r]
             if self.wd_on_out:
-                gram = core.T @ g @ core
+                gram = cg.T @ g @ cg
                 u = b @ gram
-                cross = ((a @ core) * b).sum(-1)
+                cross = ((a @ cg) * b).sum(-1)
                 delta = (u * b).sum(-1)
             else:
-                cross = ((core @ a.transpose(1, 2)) * b).sum(1)
-                gram = core @ g @ core.T
+                cross = ((cg @ a.transpose(1, 2)) * b).sum(1)
+                gram = cg @ g @ cg.T
                 delta = ((b.transpose(1, 2) @ gram) * b.transpose(1, 2)).sum(-1)
             norm = (base2 + 2 * cross + delta).clamp_min(0).sqrt() + eps
             flat.append((mag / norm).reshape(-1))
@@ -950,7 +968,7 @@ class NaraWeightAdapter(WeightAdapterBase):
                     f"dora_scale shape {tuple(first_dora.shape)} matches neither axis "
                     f"({out_features}, {in_features})"
                 )
-        rank = rank_of(variant, parts[0][2])
+        rank = max(rank_of(variant, ts) for _, _, ts, _, _ in parts)
         spec = _WeightSpec(hyper, variant, export_sigma, layout, rank, wd_on_out)
         # comfy rebuilds adapters with `type(v)(loaded_keys, weights)`: the subclass
         # carries the spec so the constructor never has to read `weights`.
@@ -1001,7 +1019,8 @@ class NaraWeightAdapter(WeightAdapterBase):
             scale = self._scale(alpha, ts)
             up = ts["lora_up.weight"].to(dt)
             down = ts["lora_down.weight"].to(dt)
-            upc = (up @ core_t.T) * scale
+            r = down.shape[0]
+            upc = (up @ core_t[:r, :r].T) * scale
             ws = weight if offset is None else weight.narrow(*offset)
             if dora_idx is None:
                 ws.addmm_(upc, down, beta=1.0, alpha=m)
